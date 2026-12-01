@@ -5,6 +5,10 @@ const { StatusCodeError } = require("../endpointHelper.js");
 const { Role } = require("../model/model.js");
 const dbModel = require("./dbModel.js");
 const logger = require("../logs.js");
+
+// Thrown for a config problem that must stop the service from starting.
+class ConfigError extends Error {}
+
 class DB {
   constructor() {
     this.initialized = this.initializeDatabase();
@@ -101,26 +105,50 @@ class DB {
         [email],
       );
       const user = userResult[0];
+      // Always compare: a missing password must never count as a match.
       if (
         !user ||
-        (password && !(await bcrypt.compare(password, user.password)))
+        !password ||
+        !(await bcrypt.compare(password, user.password))
       ) {
         throw new StatusCodeError("unknown user", 404);
       }
-
-      const roleResult = await this.query(
-        connection,
-        `SELECT * FROM userRole WHERE userId=?`,
-        [user.id],
-      );
-      const roles = roleResult.map((r) => {
-        return { objectId: r.objectId || undefined, role: r.role };
-      });
-
-      return { ...user, roles: roles, password: undefined };
+      return await this.withRoles(connection, user);
     } finally {
       connection.end();
     }
+  }
+
+  // Doesn't check a password, so only call this for an already authorized request.
+  async getUserById(userId) {
+    const connection = await this.getConnection();
+    try {
+      const userResult = await this.query(
+        connection,
+        `SELECT * FROM user WHERE id=?`,
+        [userId],
+      );
+      const user = userResult[0];
+      if (!user) {
+        throw new StatusCodeError("unknown user", 404);
+      }
+      return await this.withRoles(connection, user);
+    } finally {
+      connection.end();
+    }
+  }
+
+  async withRoles(connection, user) {
+    const roleResult = await this.query(
+      connection,
+      `SELECT * FROM userRole WHERE userId=?`,
+      [user.id],
+    );
+    const roles = roleResult.map((r) => {
+      return { objectId: r.objectId || undefined, role: r.role };
+    });
+
+    return { ...user, roles: roles, password: undefined };
   }
 
   async updateUser(userId, name, email, password) {
@@ -141,7 +169,7 @@ class DB {
         const query = `UPDATE user SET ${params.join(", ")} WHERE id=${userId}`;
         await this.query(connection, query);
       }
-      return this.getUser(email, password);
+      return this.getUserById(userId);
     } finally {
       connection.end();
     }
@@ -382,9 +410,12 @@ class DB {
         await this.query(connection, `DELETE FROM store WHERE franchiseId=?`, [
           franchiseId,
         ]);
-        await this.query(connection, `DELETE FROM userRole WHERE objectId=?`, [
-          franchiseId,
-        ]);
+        // Other roles use objectId 0, so only remove franchisee roles.
+        await this.query(
+          connection,
+          `DELETE FROM userRole WHERE objectId=? AND role=?`,
+          [franchiseId, Role.Franchisee],
+        );
         await this.query(connection, `DELETE FROM franchise WHERE id=?`, [
           franchiseId,
         ]);
@@ -529,6 +560,10 @@ class DB {
           dbExists ? "Database exists" : "Database does not exist, creating it",
         );
 
+        // Check this before creating anything. Otherwise a failed first start
+        // leaves a database behind, and the next start would skip the admin.
+        const initialAdmin = dbExists ? null : this.getInitialAdmin();
+
         await connection.query(
           `CREATE DATABASE IF NOT EXISTS ${config.db.connection.database}`,
         );
@@ -542,19 +577,16 @@ class DB {
           await connection.query(statement);
         }
 
-        if (!dbExists) {
-          const defaultAdmin = {
-            name: "常用名字",
-            email: "a@jwt.com",
-            password: "admin",
-            roles: [{ role: Role.Admin }],
-          };
-          this.addUser(defaultAdmin);
+        if (initialAdmin) {
+          this.addUser(initialAdmin);
         }
       } finally {
         connection.end();
       }
     } catch (err) {
+      if (err instanceof ConfigError) {
+        throw err;
+      }
       console.error(
         JSON.stringify({
           message: "Error initializing database",
@@ -563,6 +595,21 @@ class DB {
         }),
       );
     }
+  }
+
+  getInitialAdmin() {
+    const { name, email, password } = config.defaultAdmin ?? {};
+    if (!email || !password) {
+      throw new ConfigError(
+        "config.js must set defaultAdmin.email and defaultAdmin.password to create a new database",
+      );
+    }
+    return {
+      name: name || "常用名字",
+      email,
+      password,
+      roles: [{ role: Role.Admin }],
+    };
   }
 
   async checkDatabaseExists(connection) {

@@ -2,11 +2,17 @@
 
 # Check if host is provided as a command line argument
 if [ -z "$1" ]; then
-  echo "Usage: $0 <host>"
-  echo "Example: $0 http://localhost:3000"
+  echo "Usage: DINER_PASSWORD=<password> FRANCHISEE_PASSWORD=<password> $0 <host>"
+  echo "Example host: http://localhost:3000"
   exit 1
 fi
 host=$1
+
+# The same passwords generatePizzaData.sh was given
+if [ -z "$DINER_PASSWORD" ] || [ -z "$FRANCHISEE_PASSWORD" ]; then
+  echo "Set DINER_PASSWORD and FRANCHISEE_PASSWORD to the accounts' passwords"
+  exit 1
+fi
 
 # Trap SIGINT (Ctrl+C) to execute the cleanup function
 cleanup() {
@@ -22,9 +28,10 @@ execute_curl() {
 }
 
 # Function to login and get a token
+# jq escapes the password, and curl reads it from stdin so it isn't in the process list
 login() {
-  response=$(curl -s -X PUT $host/api/auth -d "{\"email\":\"$1\", \"password\":\"$2\"}" -H 'Content-Type: application/json')
-  token=$(echo $response | jq -r '.token')
+  response=$(LOGIN_EMAIL="$1" LOGIN_PASSWORD="$2" jq -n '{email: env.LOGIN_EMAIL, password: env.LOGIN_PASSWORD}' | curl -s -X PUT $host/api/auth -d @- -H 'Content-Type: application/json')
+  token=$(echo "$response" | jq -r '.token // empty')
   echo $token
 }
 
@@ -46,7 +53,7 @@ pid2=$!
 
 # Simulate a franchisee logging in every two minutes
 while true; do
-  token=$(login "f@jwt.com" "franchisee")
+  token=$(login "f@jwt.com" "$FRANCHISEE_PASSWORD")
   echo "Login franchisee..." $( [ -z "$token" ] && echo "false" || echo "true" )
   sleep 110
   result=$(execute_curl "-X DELETE $host/api/auth -H \"Authorization: Bearer $token\"")
@@ -57,7 +64,7 @@ pid3=$!
 
 # Simulate a diner ordering a pizza every 50 seconds
 while true; do
-  token=$(login "d@jwt.com" "diner")
+  token=$(login "d@jwt.com" "$DINER_PASSWORD")
   echo "Login diner..." $( [ -z "$token" ] && echo "false" || echo "true" )
   result=$(execute_curl "-X POST $host/api/order -H 'Content-Type: application/json' -d '{\"franchiseId\": 1, \"storeId\":1, \"items\":[{ \"menuId\": 1, \"description\": \"Veggie\", \"price\": 0.05 }]}'  -H \"Authorization: Bearer $token\"")
   echo "Bought a pizza..." $result
@@ -70,7 +77,7 @@ pid4=$!
 
 # Simulate a failed pizza order every 5 minutes
 while true; do
-  token=$(login "d@jwt.com" "diner")
+  token=$(login "d@jwt.com" "$DINER_PASSWORD")
   echo "Login hungry diner..." $( [ -z "$token" ] && echo "false" || echo "true" )
 
   items='{ "menuId": 1, "description": "Veggie", "price": 0.05 }'

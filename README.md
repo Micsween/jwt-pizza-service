@@ -24,6 +24,12 @@ module.exports = {
     },
     listPerPage: 10,
   },
+  // The admin account made the first time the service creates its database.
+  // Required for a new database, ignored if the database already exists.
+  defaultAdmin: {
+    email: "youradminemailhere",
+    password: "yourlongrandompasswordhere",
+  },
   factory: {
     url: "https://pizza-factory.cs329.click",
     apiKey: "yourapikeyhere",

@@ -164,6 +164,50 @@ test("list users forbidden for non-admin", async () => {
   expect(deleteRes.status).toBe(200);
 });
 
+// updateUser used to look the user up with no password (see V1), so make sure
+// profile edits that leave the password alone still work
+test("update user without changing the password", async () => {
+  const [user, userToken] = await registerUser(randomName());
+  const newName = randomName();
+
+  const updateRes = await request(app)
+    .put(`/api/user/${user.id}`)
+    .set("Authorization", `Bearer ${userToken}`)
+    .send({ name: newName, email: user.email });
+  expect(updateRes.status).toBe(200);
+  expect(updateRes.body.user).toEqual({
+    id: user.id,
+    name: newName,
+    email: user.email,
+    roles: [{ role: Role.Diner }],
+  });
+
+  // the returned token works, and the original password still logs in
+  const meRes = await request(app)
+    .get("/api/user/me")
+    .set("Authorization", `Bearer ${updateRes.body.token}`);
+  expect(meRes.body).toMatchObject({ id: user.id, name: newName });
+  const loginRes = await request(app)
+    .put("/api/auth")
+    .send({ email: user.email, password: user.password });
+  expect(loginRes.status).toBe(200);
+});
+
+test("update user password", async () => {
+  const [user, userToken] = await registerUser(randomName());
+
+  const updateRes = await request(app)
+    .put(`/api/user/${user.id}`)
+    .set("Authorization", `Bearer ${userToken}`)
+    .send({ email: user.email, password: "new password" });
+  expect(updateRes.status).toBe(200);
+
+  const login = (password) =>
+    request(app).put("/api/auth").send({ email: user.email, password });
+  expect((await login("new password")).status).toBe(200);
+  expect((await login(user.password)).status).toBe(404);
+});
+
 async function registerUser(name = "pizza diner") {
   const testUser = {
     name,

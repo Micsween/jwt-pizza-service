@@ -1,17 +1,37 @@
 # Check if host is provided as a command line argument
 if [ -z "$1" ]; then
-  echo "Usage: $0 <host>"
-  echo "Example: $0 http://localhost:3000"
+  echo "Usage: ADMIN_EMAIL=<email> ADMIN_PASSWORD=<password> DINER_PASSWORD=<password> FRANCHISEE_PASSWORD=<password> $0 <host>"
+  echo "Example host: http://localhost:3000"
   exit 1
 fi
 host=$1
 
-response=$(curl -s -X PUT $host/api/auth -d '{"email":"a@jwt.com", "password":"admin"}' -H 'Content-Type: application/json')
-token=$(echo $response | jq -r '.token')
+# The admin login is whatever defaultAdmin is set to in the service's config.js
+if [ -z "$ADMIN_EMAIL" ] || [ -z "$ADMIN_PASSWORD" ]; then
+  echo "Set ADMIN_EMAIL and ADMIN_PASSWORD to the service's admin login"
+  exit 1
+fi
+
+# The passwords to give the diner and franchisee accounts this script creates
+if [ -z "$DINER_PASSWORD" ] || [ -z "$FRANCHISEE_PASSWORD" ]; then
+  echo "Set DINER_PASSWORD and FRANCHISEE_PASSWORD for the accounts to create"
+  exit 1
+fi
+# so jq can read them below
+export ADMIN_EMAIL ADMIN_PASSWORD DINER_PASSWORD FRANCHISEE_PASSWORD
+
+# jq builds the JSON so any password is escaped, and curl reads it from stdin
+# so the password doesn't show up in the process list
+response=$(jq -n '{email: env.ADMIN_EMAIL, password: env.ADMIN_PASSWORD}' | curl -s -X PUT $host/api/auth -d @- -H 'Content-Type: application/json')
+token=$(echo "$response" | jq -r '.token // empty')
+if [ -z "$token" ]; then
+  echo "Admin login failed"
+  exit 1
+fi
 
 # Add users
-curl -X POST $host/api/auth -d '{"name":"pizza diner", "email":"d@jwt.com", "password":"diner"}' -H 'Content-Type: application/json'
-curl -X POST $host/api/auth -d '{"name":"pizza franchisee", "email":"f@jwt.com", "password":"franchisee"}' -H 'Content-Type: application/json'
+jq -n '{name: "pizza diner", email: "d@jwt.com", password: env.DINER_PASSWORD}' | curl -X POST $host/api/auth -d @- -H 'Content-Type: application/json'
+jq -n '{name: "pizza franchisee", email: "f@jwt.com", password: env.FRANCHISEE_PASSWORD}' | curl -X POST $host/api/auth -d @- -H 'Content-Type: application/json'
 
 # Add menu
 curl -X PUT $host/api/order/menu -H 'Content-Type: application/json' -d '{ "title":"Veggie", "description": "A garden of delight", "image":"pizza1.png", "price": 0.0038 }'  -H "Authorization: Bearer $token"

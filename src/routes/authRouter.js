@@ -2,7 +2,7 @@ const express = require("express");
 const { authAttempt } = require("../metrics.js");
 const jwt = require("jsonwebtoken");
 const config = require("../config.js");
-const { asyncHandler } = require("../endpointHelper.js");
+const { asyncHandler, StatusCodeError } = require("../endpointHelper.js");
 const { DB, Role } = require("../database/database.js");
 
 const authRouter = express.Router();
@@ -27,12 +27,12 @@ authRouter.docs = [
     method: "PUT",
     path: "/api/auth",
     description: "Login existing user",
-    example: `curl -X PUT localhost:3000/api/auth -d '{"email":"a@jwt.com", "password":"admin"}' -H 'Content-Type: application/json'`,
+    example: `curl -X PUT localhost:3000/api/auth -d '{"email":"admin@example.com", "password":"yourpassword"}' -H 'Content-Type: application/json'`,
     response: {
       user: {
         id: 1,
         name: "常用名字",
-        email: "a@jwt.com",
+        email: "admin@example.com",
         roles: [{ role: "admin" }],
       },
       token: "tttttt",
@@ -100,6 +100,9 @@ authRouter.put(
   asyncHandler(async (req, res) => {
     try {
       const { email, password } = req.body;
+      if (!email || !password) {
+        throw new StatusCodeError("email and password are required", 400);
+      }
       const user = await DB.getUser(email, password);
       const auth = await setAuth(user);
       authAttempt(true);

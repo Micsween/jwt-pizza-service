@@ -223,3 +223,77 @@ test("delete a store as a non-admin user", async () => {
   expect(deleteSpy).not.toHaveBeenCalled();
   deleteSpy.mockRestore();
 });
+
+// V3: deleting a franchise used to need no login at all.
+// These mock DB.deleteFranchise so a regression can't delete real data.
+test.each([
+  ["without logging in", () => null, 401, "unauthorized"],
+  ["as a diner", () => testUserAuthToken, 403, "unable to delete a franchise"],
+  [
+    "as the franchise's own franchisee",
+    () => testFranchiseeAuthToken,
+    403,
+    "unable to delete a franchise",
+  ],
+])("delete a franchise %s", async (_label, getToken, status, message) => {
+  const deleteSpy = jest.spyOn(DB, "deleteFranchise").mockResolvedValue();
+  const token = getToken();
+
+  const deleteReq = request(app).delete(`/api/franchise/${testFranchise.id}`);
+  if (token) deleteReq.set("Authorization", `Bearer ${token}`);
+  const deleteRes = await deleteReq;
+
+  expect(deleteRes.status).toBe(status);
+  expect(deleteRes.body.message).toBe(message);
+  expect(deleteSpy).not.toHaveBeenCalled();
+});
+
+// 0 is the objectId of every role that isn't tied to a franchise
+test.each(["0", "-1", "1.5", "abc"])(
+  "delete a franchise with the invalid id %s",
+  async (id) => {
+    const deleteSpy = jest.spyOn(DB, "deleteFranchise").mockResolvedValue();
+
+    const deleteRes = await request(app)
+      .delete(`/api/franchise/${id}`)
+      .set("Authorization", `Bearer ${testAdminAuthToken}`);
+
+    expect(deleteRes.status).toBe(400);
+    expect(deleteRes.body.message).toBe("invalid franchise id");
+    expect(deleteSpy).not.toHaveBeenCalled();
+  },
+);
+
+// The database layer must not trust the route to have checked the id.
+// Uses a throwaway franchise's id instead of 0, so a failure can't touch other users.
+test("deleting a franchise only removes its franchisee roles", async () => {
+  const franchise = await DB.createFranchise({
+    name: "Roles Franchise " + randomName(),
+    admins: [{ email: testFranchisee.email }],
+  });
+  const connection = await DB.getConnection();
+  const rolesOnFranchise = async () => {
+    const [rows] = await connection.execute(
+      "SELECT role FROM userRole WHERE objectId=? ORDER BY role",
+      [franchise.id],
+    );
+    return rows.map((r) => r.role);
+  };
+
+  try {
+    await connection.execute(
+      "INSERT INTO userRole (userId, role, objectId) VALUES (?, ?, ?)",
+      [testFranchiseeId, Role.Diner, franchise.id],
+    );
+    expect(await rolesOnFranchise()).toEqual([Role.Diner, Role.Franchisee]);
+
+    await DB.deleteFranchise(franchise.id);
+
+    expect(await rolesOnFranchise()).toEqual([Role.Diner]);
+  } finally {
+    await connection.execute("DELETE FROM userRole WHERE objectId=?", [
+      franchise.id,
+    ]);
+    await connection.end();
+  }
+});

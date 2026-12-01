@@ -17,7 +17,7 @@ userRouter.docs = [
         {
           id: 1,
           name: "常用名字",
-          email: "a@jwt.com",
+          email: "admin@example.com",
           roles: [{ role: "admin" }],
         },
       ],
@@ -32,7 +32,7 @@ userRouter.docs = [
     response: {
       id: 1,
       name: "常用名字",
-      email: "a@jwt.com",
+      email: "admin@example.com",
       roles: [{ role: "admin" }],
     },
   },
@@ -41,12 +41,12 @@ userRouter.docs = [
     path: "/api/user/:userId",
     requiresAuth: true,
     description: "Update user",
-    example: `curl -X PUT localhost:3000/api/user/1 -d '{"name":"常用名字", "email":"a@jwt.com", "password":"admin"}' -H 'Content-Type: application/json' -H 'Authorization: Bearer tttttt'`,
+    example: `curl -X PUT localhost:3000/api/user/1 -d '{"name":"常用名字", "email":"admin@example.com", "password":"yourpassword"}' -H 'Content-Type: application/json' -H 'Authorization: Bearer tttttt'`,
     response: {
       user: {
         id: 1,
         name: "常用名字",
-        email: "a@jwt.com",
+        email: "admin@example.com",
         roles: [{ role: "admin" }],
       },
       token: "tttttt",

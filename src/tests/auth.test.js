@@ -52,6 +52,43 @@ test("login", async () => {
   expect(loginRes.body.user).toMatchObject(user);
 });
 
+// V1: login used to skip the password check when no password was sent
+test.each([
+  ["missing", undefined],
+  ["empty", ""],
+  ["null", null],
+  ["false", false],
+  ["zero", 0],
+])("login is rejected when the password is %s", async (_label, password) => {
+  const loginRes = await request(app)
+    .put("/api/auth")
+    .send({ email: testUser.email, password });
+  expect(loginRes.status).toBe(400);
+  expect(loginRes.body.message).toBe("email and password are required");
+  expect(loginRes.body.token).toBeUndefined();
+});
+
+test("login is rejected when the email is missing", async () => {
+  const loginRes = await request(app)
+    .put("/api/auth")
+    .send({ password: testUser.password });
+  expect(loginRes.status).toBe(400);
+  expect(loginRes.body.message).toBe("email and password are required");
+});
+
+test("login is rejected when the password is wrong", async () => {
+  const loginRes = await request(app)
+    .put("/api/auth")
+    .send({ email: testUser.email, password: testUser.password + "wrong" });
+  expect(loginRes.status).toBe(404);
+  expect(loginRes.body.token).toBeUndefined();
+});
+
+// The database layer must not trust the route to have checked the password
+test("getUser rejects a missing password", async () => {
+  await expect(DB.getUser(testUser.email)).rejects.toThrow("unknown user");
+});
+
 test("buy a pizza as a registered user", async () => {
   const order = {
     franchiseId: 1,
