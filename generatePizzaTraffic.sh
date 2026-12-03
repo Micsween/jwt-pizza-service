@@ -66,7 +66,7 @@ pid3=$!
 while true; do
   token=$(login "d@jwt.com" "$DINER_PASSWORD")
   echo "Login diner..." $( [ -z "$token" ] && echo "false" || echo "true" )
-  result=$(execute_curl "-X POST $host/api/order -H 'Content-Type: application/json' -d '{\"franchiseId\": 1, \"storeId\":1, \"items\":[{ \"menuId\": 1, \"description\": \"Veggie\", \"price\": 0.05 }]}'  -H \"Authorization: Bearer $token\"")
+  result=$(execute_curl "-X POST $host/api/order -H 'Content-Type: application/json' -d '{\"franchiseId\": 1, \"storeId\":1, \"items\":[{ \"menuId\": 1 }]}'  -H \"Authorization: Bearer $token\"")
   echo "Bought a pizza..." $result
   sleep 20
   result=$(execute_curl "-X DELETE $host/api/auth -H \"Authorization: Bearer $token\"")
@@ -80,9 +80,9 @@ while true; do
   token=$(login "d@jwt.com" "$DINER_PASSWORD")
   echo "Login hungry diner..." $( [ -z "$token" ] && echo "false" || echo "true" )
 
-  items='{ "menuId": 1, "description": "Veggie", "price": 0.05 }'
+  items='{ "menuId": 1 }'
   for (( i=0; i < 21; i++ ))
-  do items+=', { "menuId": 1, "description": "Veggie", "price": 0.05 }'
+  do items+=', { "menuId": 1 }'
   done
   
   result=$(execute_curl "-X POST $host/api/order -H 'Content-Type: application/json' -d '{\"franchiseId\": 1, \"storeId\":1, \"items\":[$items]}'  -H \"Authorization: Bearer $token\"")

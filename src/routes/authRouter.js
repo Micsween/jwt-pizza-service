@@ -1,9 +1,39 @@
 const express = require("express");
+const { rateLimit } = require("express-rate-limit");
 const { authAttempt } = require("../metrics.js");
 const jwt = require("jsonwebtoken");
 const config = require("../config.js");
 const { asyncHandler, StatusCodeError } = require("../endpointHelper.js");
 const { DB, Role } = require("../database/database.js");
+const { passwordProblem } = require("../passwordPolicy.js");
+
+// Tokens stop working after this long, even if nobody logs out (V16).
+const TOKEN_LIFETIME = config.jwtExpiresIn ?? "1d";
+
+// Failed logins allowed in each window before answering 429 (V9). Successful
+// logins don't count. The per-account limit stops guessing one password, and
+// the per-IP limit stops trying a few passwords on many accounts.
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const loginLimiters = [
+  { limit: 30, keyGenerator: undefined }, // the default key is the client IP
+  {
+    limit: 10,
+    keyGenerator: (req) => `email:${String(req.body?.email).toLowerCase()}`,
+  },
+].map(({ limit, keyGenerator }) =>
+  rateLimit({
+    windowMs: LOGIN_WINDOW_MS,
+    limit,
+    keyGenerator,
+    skipSuccessfulRequests: true,
+    standardHeaders: "draft-8",
+    legacyHeaders: false,
+    handler: (req, res) => {
+      authAttempt(false);
+      res.status(429).json({ message: "too many failed logins, try again later" });
+    },
+  }),
+);
 
 const authRouter = express.Router();
 
@@ -12,7 +42,7 @@ authRouter.docs = [
     method: "POST",
     path: "/api/auth",
     description: "Register a new user",
-    example: `curl -X POST localhost:3000/api/auth -d '{"name":"pizza diner", "email":"d@jwt.com", "password":"diner"}' -H 'Content-Type: application/json'`,
+    example: `curl -X POST localhost:3000/api/auth -d '{"name":"pizza diner", "email":"d@jwt.com", "password":"a long diner password"}' -H 'Content-Type: application/json'`,
     response: {
       user: {
         id: 2,
@@ -52,9 +82,14 @@ async function setAuthUser(req, res, next) {
   const token = readAuthToken(req);
   if (token) {
     try {
+      // Check the database to make sure the token hasn't been logged out.
       if (await DB.isLoggedIn(token)) {
-        // Check the database to make sure the token is valid.
-        req.user = jwt.verify(token, config.jwtSecret);
+        const claims = jwt.verify(token, config.jwtSecret, {
+          algorithms: ["HS256"],
+        });
+        // Roles come from the database, not the token, so a removed role
+        // stops working right away (V16).
+        req.user = await DB.getUserById(claims.id);
         req.user.isRole = (role) =>
           !!req.user.roles.find((r) => r.role === role);
       }
@@ -83,6 +118,10 @@ authRouter.post(
         .status(400)
         .json({ message: "name, email, and password are required" });
     }
+    const problem = passwordProblem(password);
+    if (problem) {
+      throw new StatusCodeError(problem, 400);
+    }
     const user = await DB.addUser({
       name,
       email,
@@ -97,6 +136,7 @@ authRouter.post(
 // login
 authRouter.put(
   "/",
+  ...loginLimiters,
   asyncHandler(async (req, res) => {
     try {
       const { email, password } = req.body;
@@ -125,7 +165,10 @@ authRouter.delete(
 );
 
 async function setAuth(user) {
-  const token = jwt.sign(user, config.jwtSecret);
+  const token = jwt.sign(user, config.jwtSecret, {
+    algorithm: "HS256",
+    expiresIn: TOKEN_LIFETIME,
+  });
   await DB.loginUser(user.id, token);
   return token;
 }

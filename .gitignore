@@ -6,3 +6,4 @@ coverage
 dist
 docker-compose.yml
 config.js
+artifacts.md

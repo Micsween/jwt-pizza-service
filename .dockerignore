@@ -1,0 +1,9 @@
+# Keep secrets, tests and dev files out of the image (V17)
+node_modules
+tests
+*.test.js
+coverage
+.git
+.github
+.env*
+jwtpizza-service.json

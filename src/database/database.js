@@ -1,7 +1,7 @@
 const mysql = require("mysql2/promise");
 const bcrypt = require("bcrypt");
 const config = require("../config.js");
-const { StatusCodeError } = require("../endpointHelper.js");
+const { StatusCodeError, parseIntParam } = require("../endpointHelper.js");
 const { Role } = require("../model/model.js");
 const dbModel = require("./dbModel.js");
 const logger = require("../logs.js");
@@ -9,8 +9,16 @@ const logger = require("../logs.js");
 // Thrown for a config problem that must stop the service from starting.
 class ConfigError extends Error {}
 
+// Compared against when the email is unknown, so a login takes about as long
+// whether or not the account exists (V12).
+const DUMMY_HASH = bcrypt.hashSync("no account has this password", 10);
+
+// Pages may never be bigger than this, whatever the client asks for (V7, V13).
+const MAX_PAGE_SIZE = 100;
+
 class DB {
   constructor() {
+    this.pool = null;
     this.initialized = this.initializeDatabase();
   }
 
@@ -20,7 +28,7 @@ class DB {
       const rows = await this.query(connection, `SELECT * FROM menu`);
       return rows;
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -35,7 +43,7 @@ class DB {
       );
       return { ...item, id: addResult.insertId };
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -49,20 +57,21 @@ class DB {
       );
       return { ok: result.affectedRows > 0 };
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
   async addUser(user) {
     const connection = await this.getConnection();
     try {
+      await this.assertEmailAvailable(connection, user.email);
       const hashedPassword = await bcrypt.hash(user.password, 10);
 
       const userResult = await this.query(
         connection,
         `INSERT INTO user (name, email, password) VALUES (?, ?, ?)`,
         [user.name, user.email, hashedPassword],
-      );
+      ).catch(rejectDuplicateEmail);
       const userId = userResult.insertId;
       for (const role of user.roles) {
         switch (role.role) {
@@ -92,7 +101,7 @@ class DB {
       }
       return { ...user, id: userId, password: undefined };
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -105,17 +114,18 @@ class DB {
         [email],
       );
       const user = userResult[0];
-      // Always compare: a missing password must never count as a match.
-      if (
-        !user ||
-        !password ||
-        !(await bcrypt.compare(password, user.password))
-      ) {
+      // Always run bcrypt, even for an unknown email, so the response time
+      // doesn't reveal which emails have accounts. A missing password never matches.
+      const matches = await bcrypt.compare(
+        password || "",
+        user?.password ?? DUMMY_HASH,
+      );
+      if (!user || !password || !matches) {
         throw new StatusCodeError("unknown user", 404);
       }
       return await this.withRoles(connection, user);
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -134,7 +144,7 @@ class DB {
       }
       return await this.withRoles(connection, user);
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -154,24 +164,52 @@ class DB {
   async updateUser(userId, name, email, password) {
     const connection = await this.getConnection();
     try {
-      const params = [];
+      // Values only ever go in as placeholders, never into the SQL text (V4).
+      const sets = [];
+      const values = [];
       if (password) {
-        const hashedPassword = await bcrypt.hash(password, 10);
-        params.push(`password='${hashedPassword}'`);
+        sets.push("password=?");
+        values.push(await bcrypt.hash(password, 10));
       }
       if (email) {
-        params.push(`email='${email}'`);
+        await this.assertEmailAvailable(connection, email, userId);
+        sets.push("email=?");
+        values.push(email);
       }
       if (name) {
-        params.push(`name='${name}'`);
+        sets.push("name=?");
+        values.push(name);
       }
-      if (params.length > 0) {
-        const query = `UPDATE user SET ${params.join(", ")} WHERE id=${userId}`;
-        await this.query(connection, query);
+      if (sets.length > 0) {
+        await this.query(
+          connection,
+          `UPDATE user SET ${sets.join(", ")} WHERE id=?`,
+          [...values, userId],
+        ).catch(rejectDuplicateEmail);
       }
+      if (password) {
+        // A new password ends every existing session (V16).
+        await this.query(connection, `DELETE FROM auth WHERE userId=?`, [
+          userId,
+        ]);
+      }
+      // Look the user up by id, never by the (client supplied) email (V5).
       return this.getUserById(userId);
     } finally {
-      connection.end();
+      connection.release();
+    }
+  }
+
+  // The unique index on user.email is what really prevents duplicates. This
+  // covers databases that don't have the index yet, and gives a clear error (V5).
+  async assertEmailAvailable(connection, email, exceptUserId = 0) {
+    const rows = await this.query(
+      connection,
+      `SELECT id FROM user WHERE email=? AND id<>?`,
+      [email, exceptUserId],
+    );
+    if (rows.length > 0) {
+      throw new StatusCodeError("email is already in use", 409);
     }
   }
 
@@ -202,16 +240,19 @@ class DB {
         return false;
       }
     } finally {
-      connection.end();
+      connection.release();
     }
     return true;
   }
+
   async getFranchises(authUser, page = 0, limit = 10, nameFilter = "*") {
-    const connection = await this.getConnection();
-
+    // Checked here as well as in the route, because these go into the SQL text.
+    page = parseIntParam(page, "page", { min: 0 });
+    limit = parseIntParam(limit, "limit", { min: 1, max: MAX_PAGE_SIZE });
     const offset = page * limit;
-    nameFilter = nameFilter.replace(/\*/g, "%");
+    nameFilter = toLikePattern(nameFilter);
 
+    const connection = await this.getConnection();
     try {
       let franchises = await this.query(
         connection,
@@ -237,15 +278,17 @@ class DB {
       }
       return [franchises, more];
     } finally {
-      connection.end();
+      connection.release();
     }
   }
+
   async getUsers(page = 1, limit = 10, nameFilter = "*") {
-    const connection = await this.getConnection();
-
+    page = parseIntParam(page, "page", { min: 1 });
+    limit = parseIntParam(limit, "limit", { min: 1, max: MAX_PAGE_SIZE });
     const offset = this.getOffset(page, limit);
-    nameFilter = nameFilter.replace(/\*/g, "%");
+    nameFilter = toLikePattern(nameFilter);
 
+    const connection = await this.getConnection();
     try {
       let users = await this.query(
         connection,
@@ -273,7 +316,7 @@ class DB {
 
       return { users: users, more: more };
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -287,7 +330,7 @@ class DB {
         [token, userId],
       );
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -302,7 +345,7 @@ class DB {
       );
       return authResult.length > 0;
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -312,11 +355,12 @@ class DB {
     try {
       await this.query(connection, `DELETE FROM auth WHERE token=?`, [token]);
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
   async getOrders(user, page = 1) {
+    page = parseIntParam(page, "page", { min: 1 });
     const connection = await this.getConnection();
     try {
       const offset = this.getOffset(page, config.db.listPerPage);
@@ -335,30 +379,71 @@ class DB {
       }
       return { dinerId: user.id, orders: orders, page };
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
+  // The client only says which pizzas it wants. The description and price
+  // always come from the menu, never from the request (V8).
   async addDinerOrder(user, order) {
     const connection = await this.getConnection();
     try {
-      const orderResult = await this.query(
+      // Check everything before inserting, so a rejected order leaves nothing behind.
+      const [store] = await this.query(
         connection,
-        `INSERT INTO dinerOrder (dinerId, franchiseId, storeId, date) VALUES (?, ?, ?, now())`,
-        [user.id, order.franchiseId, order.storeId],
+        `SELECT id FROM store WHERE id=? AND franchiseId=?`,
+        [order.storeId, order.franchiseId],
       );
-      const orderId = orderResult.insertId;
-      for (const item of order.items) {
-        const menuId = await this.getID(connection, "id", item.menuId, "menu");
-        await this.query(
-          connection,
-          `INSERT INTO orderItem (orderId, menuId, description, price) VALUES (?, ?, ?, ?)`,
-          [orderId, menuId, item.description, item.price],
-        );
+      if (!store) {
+        throw new StatusCodeError("unknown store", 400);
       }
-      return { ...order, id: orderId };
+
+      const items = [];
+      for (const item of order.items) {
+        const [menuItem] = await this.query(
+          connection,
+          `SELECT id, title, price FROM menu WHERE id=?`,
+          [item.menuId],
+        );
+        if (!menuItem) {
+          throw new StatusCodeError("unknown menu item", 400);
+        }
+        items.push({
+          menuId: menuItem.id,
+          description: menuItem.title,
+          price: menuItem.price,
+        });
+      }
+
+      await connection.beginTransaction();
+      try {
+        const orderResult = await this.query(
+          connection,
+          `INSERT INTO dinerOrder (dinerId, franchiseId, storeId, date) VALUES (?, ?, ?, now())`,
+          [user.id, order.franchiseId, order.storeId],
+        );
+        const orderId = orderResult.insertId;
+        for (const item of items) {
+          await this.query(
+            connection,
+            `INSERT INTO orderItem (orderId, menuId, description, price) VALUES (?, ?, ?, ?)`,
+            [orderId, item.menuId, item.description, item.price],
+          );
+        }
+        await connection.commit();
+        // Return the looked-up items, so the factory and metrics get real prices.
+        return {
+          franchiseId: order.franchiseId,
+          storeId: order.storeId,
+          items,
+          id: orderId,
+        };
+      } catch (e) {
+        await connection.rollback();
+        throw e;
+      }
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -398,7 +483,7 @@ class DB {
 
       return franchise;
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -425,7 +510,7 @@ class DB {
         throw new StatusCodeError("unable to delete franchise", 500);
       }
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -444,14 +529,15 @@ class DB {
       franchiseIds = franchiseIds.map((v) => v.objectId);
       const franchises = await this.query(
         connection,
-        `SELECT id, name FROM franchise WHERE id in (${franchiseIds.join(",")})`,
+        `SELECT id, name FROM franchise WHERE id in (${franchiseIds.map(() => "?").join(",")})`,
+        franchiseIds,
       );
       for (const franchise of franchises) {
         await this.getFranchise(franchise);
       }
       return franchises;
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -472,7 +558,7 @@ class DB {
 
       return franchise;
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -486,7 +572,7 @@ class DB {
       );
       return { id: insertResult.insertId, franchiseId, name: store.name };
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
@@ -499,12 +585,12 @@ class DB {
         [franchiseId, storeId],
       );
     } finally {
-      connection.end();
+      connection.release();
     }
   }
 
   getOffset(currentPage = 1, listPerPage) {
-    return (currentPage - 1) * [listPerPage];
+    return (currentPage - 1) * listPerPage;
   }
 
   getTokenSignature(token) {
@@ -531,29 +617,34 @@ class DB {
     throw new Error("No ID found");
   }
 
+  // Connections come from a pool, so a burst of requests can't open an
+  // unlimited number of database connections (V13). Always release() them.
   async getConnection() {
     // Make sure the database is initialized before trying to get a connection.
     await this.initialized;
-    return this._getConnection();
+    if (!this.pool) {
+      this.pool = mysql.createPool({
+        ...connectionOptions(),
+        database: config.db.connection.database,
+        connectionLimit: config.db.connection.connectionLimit ?? 10,
+      });
+    }
+    return this.pool.getConnection();
   }
 
-  async _getConnection(setUse = true) {
-    const connection = await mysql.createConnection({
-      host: config.db.connection.host,
-      user: config.db.connection.user,
-      password: config.db.connection.password,
-      connectTimeout: config.db.connection.connectTimeout,
-      decimalNumbers: true,
-    });
-    if (setUse) {
-      await connection.query(`USE ${config.db.connection.database}`);
+  // Closes the pool's idle connections, so the process can exit (used by tests).
+  async close() {
+    await this.initialized.catch(() => {});
+    if (this.pool) {
+      const pool = this.pool;
+      this.pool = null;
+      await pool.end();
     }
-    return connection;
   }
 
   async initializeDatabase() {
     try {
-      const connection = await this._getConnection(false);
+      const connection = await mysql.createConnection(connectionOptions());
       try {
         const dbExists = await this.checkDatabaseExists(connection);
         console.log(
@@ -576,6 +667,7 @@ class DB {
         for (const statement of dbModel.tableCreateStatements) {
           await connection.query(statement);
         }
+        await this.makeEmailsUnique(connection);
 
         if (initialAdmin) {
           this.addUser(initialAdmin);
@@ -587,14 +679,41 @@ class DB {
       if (err instanceof ConfigError) {
         throw err;
       }
+      // Never log the whole connection config: it holds the password (V11).
       console.error(
         JSON.stringify({
           message: "Error initializing database",
           exception: err.message,
-          connection: config.db.connection,
+          host: config.db.connection.host,
+          database: config.db.connection.database,
         }),
       );
     }
+  }
+
+  // CREATE TABLE IF NOT EXISTS doesn't change a table that already exists,
+  // so databases made before V5 was fixed get the unique email index here.
+  async makeEmailsUnique(connection) {
+    const [indexes] = await connection.query(
+      `SHOW INDEX FROM user WHERE Column_name='email' AND Non_unique=0`,
+    );
+    if (indexes.length > 0) {
+      return;
+    }
+    const [duplicates] = await connection.query(
+      `SELECT email, COUNT(*) AS count FROM user GROUP BY email HAVING count > 1`,
+    );
+    if (duplicates.length > 0) {
+      // Merging accounts needs a person to decide which one is real, so keep
+      // running without the index. addUser and updateUser still refuse new duplicates.
+      console.error(
+        JSON.stringify({
+          message: `${duplicates.length} email(s) belong to more than one user, so emails aren't unique yet. Remove the duplicate accounts and restart.`,
+        }),
+      );
+      return;
+    }
+    await connection.query(`ALTER TABLE user ADD UNIQUE INDEX (email)`);
   }
 
   getInitialAdmin() {
@@ -621,5 +740,27 @@ class DB {
   }
 }
 
+function connectionOptions() {
+  const { host, port, user, password, connectTimeout, ssl } =
+    config.db.connection;
+  // ssl is optional. For RDS, set it to "Amazon RDS" to verify the server (V14).
+  return { host, port, user, password, connectTimeout, ssl, decimalNumbers: true };
+}
+
+// Turns the name filter's * wildcards into SQL LIKE wildcards.
+function toLikePattern(nameFilter) {
+  if (typeof nameFilter !== "string") {
+    throw new StatusCodeError("invalid name filter", 400);
+  }
+  return nameFilter.replace(/\*/g, "%");
+}
+
+function rejectDuplicateEmail(err) {
+  if (err.code === "ER_DUP_ENTRY") {
+    throw new StatusCodeError("email is already in use", 409);
+  }
+  throw err;
+}
+
 const db = new DB();
-module.exports = { Role, DB: db };
+module.exports = { Role, DB: db, MAX_PAGE_SIZE };

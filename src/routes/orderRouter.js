@@ -2,7 +2,11 @@ const express = require("express");
 const config = require("../config.js");
 const { Role, DB } = require("../database/database.js");
 const { authRouter } = require("./authRouter.js");
-const { asyncHandler, StatusCodeError } = require("../endpointHelper.js");
+const {
+  asyncHandler,
+  StatusCodeError,
+  parseIntParam,
+} = require("../endpointHelper.js");
 const { pizzaPurchase, pizzaLatency } = require("../metrics.js");
 const logger = require("../logs.js");
 
@@ -59,7 +63,7 @@ orderRouter.docs = [
           franchiseId: 1,
           storeId: 1,
           date: "2024-06-05T05:14:40.000Z",
-          items: [{ id: 1, menuId: 1, description: "Veggie", price: 0.05 }],
+          items: [{ id: 1, menuId: 1, description: "Veggie", price: 0.0038 }],
         },
       ],
       page: 1,
@@ -70,12 +74,12 @@ orderRouter.docs = [
     path: "/api/order",
     requiresAuth: true,
     description: "Create a order for the authenticated user",
-    example: `curl -X POST localhost:3000/api/order -H 'Content-Type: application/json' -d '{"franchiseId": 1, "storeId":1, "items":[{ "menuId": 1, "description": "Veggie", "price": 0.05 }]}'  -H 'Authorization: Bearer tttttt'`,
+    example: `curl -X POST localhost:3000/api/order -H 'Content-Type: application/json' -d '{"franchiseId": 1, "storeId":1, "items":[{ "menuId": 1 }]}'  -H 'Authorization: Bearer tttttt'`,
     response: {
       order: {
         franchiseId: 1,
         storeId: 1,
-        items: [{ menuId: 1, description: "Veggie", price: 0.05 }],
+        items: [{ menuId: 1, description: "Veggie", price: 0.0038 }],
         id: 1,
       },
       jwt: "1111111111",
@@ -139,18 +143,31 @@ orderRouter.post(
   "/",
   authRouter.authenticateToken,
   asyncHandler(async (req, res) => {
-    const orderReq = req.body;
-    const order = await DB.addDinerOrder(req.user, orderReq);
+    const orderReq = req.body ?? {};
+    if (!Array.isArray(orderReq.items) || orderReq.items.length === 0) {
+      throw new StatusCodeError("an order needs at least one item", 400);
+    }
 
     // Too many pizzas: respond exactly like a factory failure, without
     // calling the factory. Counts as a creation failure, but not toward
-    // pizza latency, since no factory round trip happened.
-    if ((order.items?.length ?? 0) > MAX_PIZZAS_PER_ORDER) {
+    // pizza latency, since no factory round trip happened. Checked before
+    // saving anything, so a huge order never reaches the database (V13).
+    if (orderReq.items.length > MAX_PIZZAS_PER_ORDER) {
       pizzaPurchase(false);
       return res
         .status(500)
         .send({ message: "Failed to fulfill order at factory" });
     }
+
+    // Only ids are taken from the client. The price and description come
+    // from the menu (V8).
+    const order = await DB.addDinerOrder(req.user, {
+      franchiseId: parseIntParam(orderReq.franchiseId, "franchiseId", { min: 1 }),
+      storeId: parseIntParam(orderReq.storeId, "storeId", { min: 1 }),
+      items: orderReq.items.map((item) => ({
+        menuId: parseIntParam(item?.menuId, "menuId", { min: 1 }),
+      })),
+    });
 
     const factoryReq = {
       diner: { id: req.user.id, name: req.user.name, email: req.user.email },

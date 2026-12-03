@@ -5,10 +5,18 @@ on:
     branches:
       - main
   workflow_dispatch:
+
+# Every action is pinned to a full commit SHA (the comment says which release),
+# so a moved tag can't run new code with these secrets (V10).
+# Jobs get no token permissions unless they ask for them.
+permissions: {}
+
 jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.set_version.outputs.version }}
     services:
@@ -24,10 +32,10 @@ jobs:
 
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.x"
 
@@ -84,13 +92,16 @@ jobs:
           mkdir dist
           cp Dockerfile dist
           cp -r src/* dist
-          cp *.json dist
-          sed -i "s/root/${{ secrets.DB_USERNAME }}/g" dist/config.js
-          sed -i "s/tempdbpassword/${{ secrets.DB_PASSWORD }}/g" dist/config.js
-          sed -i "s/127.0.0.1/${{ secrets.DB_HOSTNAME }}/g" dist/config.js
+          cp package.json package-lock.json dist
+          # Replace the test config (it holds real secrets) with one that reads
+          # them from the environment, so the downloadable artifact holds none (V6).
+          # The deploy job fills in the values right before building the image.
+          cp deploy/production.config.js dist/config.js
+          rm -rf dist/tests
+          ! grep -rqF "${{ secrets.JWT_SECRET }}" dist
 
       - name: Update distribution artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: package
           path: dist/
@@ -104,17 +115,42 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       id-token: write
+      contents: read
     needs: build
     env:
       version: ${{needs.build.outputs.version}}
     steps:
       - name: Download distribution artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: package
 
+      # Fills config.js in from the repository secrets, only on this runner and
+      # only for the image. Passing them as env vars (not pasting them into the
+      # script) means no secret value can break or change the command.
+      # A missing secret fails here, before anything is deployed.
+      - name: Write production config
+        env:
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          DB_HOSTNAME: ${{ secrets.DB_HOSTNAME }}
+          DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          FACTORY_API_KEY: ${{ secrets.FACTORY_API_KEY }}
+          METRICS_ENDPOINT_URL: ${{ secrets.METRICS_ENDPOINT_URL }}
+          METRICS_ACCOUNT_ID: ${{ secrets.METRICS_ACCOUNT_ID_KEY }}
+          METRICS_API_KEY: ${{ secrets.METRICS_API_KEY }}
+          LOGGING_ENDPOINT_URL: ${{ secrets.LOGGING_ENDPOINT_URL }}
+          LOGGING_ACCOUNT_ID: ${{ secrets.LOGGING_ACCOUNT_ID }}
+          LOGGING_API_KEY: ${{ secrets.LOGGING_API_KEY }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const config = require("./config.js");
+            fs.writeFileSync("config.js", "module.exports = " + JSON.stringify(config, null, 2) + ";\n");
+          '
+
       - name: Create OIDC token to AWS
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           audience: sts.amazonaws.com
           aws-region: us-east-1
@@ -122,13 +158,13 @@ jobs:
 
       - name: Login to Amazon ECR
         id: login-ecr
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
 
       - name: Set up machine emulation
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
 
       - name: Set up Docker build
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build and push container image
         id: build-image

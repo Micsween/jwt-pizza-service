@@ -2,8 +2,16 @@ const request = require("supertest");
 const app = require("../service");
 const { DB, Role } = require("../database/database.js");
 const config = require("../config.js");
-const testUser = { name: "pizza diner", email: "reg@test.com", password: "a" };
-const testAdmin = { name: "admin", email: "admin@test.com", password: "admin" };
+const testUser = {
+  name: "pizza diner",
+  email: "reg@test.com",
+  password: "a long diner password",
+};
+const testAdmin = {
+  name: "admin",
+  email: "admin@test.com",
+  password: "a long admin password",
+};
 let testUserAuthToken;
 let testAdminAuthToken;
 const crustyPizza = {
@@ -13,6 +21,8 @@ const crustyPizza = {
   price: 0.0028,
 };
 let crustyId;
+let testFranchise;
+let testStore;
 
 const dbHost = config.db.connection.host;
 if (!["127.0.0.1", "localhost"].includes(dbHost)) {
@@ -34,10 +44,19 @@ beforeAll(async () => {
 
   const addedCrusty = await DB.addMenuItem(crustyPizza);
   crustyId = addedCrusty.id;
+
+  // Orders must name a real store of a real franchise (V8)
+  testFranchise = await DB.createFranchise({
+    name: "Order Franchise " + Math.random().toString(36).substring(2, 12),
+    admins: [],
+  });
+  testStore = await DB.createStore(testFranchise.id, { name: "SLC" });
 });
 
 afterAll(async () => {
   await DB.removeMenuItem({ id: crustyId });
+  await DB.deleteFranchise(testFranchise.id);
+  await DB.close();
 });
 
 test("login", async () => {
@@ -89,35 +108,39 @@ test("getUser rejects a missing password", async () => {
   await expect(DB.getUser(testUser.email)).rejects.toThrow("unknown user");
 });
 
-test("buy a pizza as a registered user", async () => {
-  const order = {
-    franchiseId: 1,
-    storeId: 1,
-    items: [
-      {
-        menuId: crustyId,
-        description: crustyPizza.title,
-        price: crustyPizza.price,
-      },
-    ],
-  };
-  //fake factory so our tests don't query the real one
-  const fetchSpy = jest.spyOn(global, "fetch").mockResolvedValue({
+// The factory is faked so tests never reach the real one.
+function fakeFactory() {
+  return jest.spyOn(global, "fetch").mockResolvedValue({
     ok: true,
     json: async () => ({
       jwt: "factory.jwt.token",
       reportUrl: "http://factory/report",
     }),
   });
+}
 
-  const orderRes = await request(app)
+function placeOrder(order) {
+  return request(app)
     .post("/api/order")
     .set("Authorization", `Bearer ${testUserAuthToken}`)
     .send(order);
-  //not sure if I like that this essentially skips checking the auth token
+}
+
+test("buy a pizza as a registered user", async () => {
+  const order = {
+    franchiseId: testFranchise.id,
+    storeId: testStore.id,
+    items: [{ menuId: crustyId }],
+  };
+  const fetchSpy = fakeFactory();
+
+  const orderRes = await placeOrder(order);
   expect(orderRes.status).toBe(200);
   expect(orderRes.body.order).toMatchObject({
     ...order,
+    items: [
+      { menuId: crustyId, description: crustyPizza.title, price: crustyPizza.price },
+    ],
     id: expect.any(Number),
   });
   expect(orderRes.body.jwt).toBe("factory.jwt.token");
@@ -126,8 +149,64 @@ test("buy a pizza as a registered user", async () => {
     url.startsWith(config.factory.url),
   );
   expect(factoryCalls).toHaveLength(1);
+});
 
-  fetchSpy.mockRestore();
+// V8: the server used to store whatever price and description the client sent.
+test.each([
+  ["free", 0],
+  ["negative", -5],
+  ["inflated", 1000],
+])("a %s price from the client is ignored", async (_label, price) => {
+  const fetchSpy = fakeFactory();
+
+  const orderRes = await placeOrder({
+    franchiseId: testFranchise.id,
+    storeId: testStore.id,
+    items: [{ menuId: crustyId, description: "Free pizza", price }],
+  });
+
+  expect(orderRes.status).toBe(200);
+  const expected = { menuId: crustyId, description: crustyPizza.title, price: crustyPizza.price };
+  expect(orderRes.body.order.items).toEqual([expected]);
+  // the factory gets the real price too
+  const [, factoryReq] = fetchSpy.mock.calls.find(([url]) =>
+    url.startsWith(config.factory.url),
+  );
+  expect(JSON.parse(factoryReq.body).order.items).toEqual([expected]);
+  // and so does the stored order
+  const ordersRes = await request(app)
+    .get("/api/order")
+    .set("Authorization", `Bearer ${testUserAuthToken}`);
+  const saved = ordersRes.body.orders.find((o) => o.id === orderRes.body.order.id);
+  expect(saved.items).toEqual([{ ...expected, id: expect.any(Number) }]);
+});
+
+test.each([
+  ["a store that doesn't exist", () => ({ storeId: 999999999 }), "unknown store"],
+  [
+    "a store of a different franchise",
+    () => ({ franchiseId: testFranchise.id + 1000000 }),
+    "unknown store",
+  ],
+  ["a pizza that isn't on the menu", () => ({ items: [{ menuId: 999999999 }] }), "unknown menu item"],
+  ["no items", () => ({ items: [] }), "an order needs at least one item"],
+  ["a menuId that isn't a number", () => ({ items: [{ menuId: "1 OR 1=1" }] }), "invalid menuId"],
+])("an order for %s is rejected", async (_label, change, message) => {
+  const fetchSpy = fakeFactory();
+
+  const orderRes = await placeOrder({
+    franchiseId: testFranchise.id,
+    storeId: testStore.id,
+    items: [{ menuId: crustyId }],
+    ...change(),
+  });
+
+  expect(orderRes.status).toBe(400);
+  expect(orderRes.body.message).toBe(message);
+  const factoryCalls = fetchSpy.mock.calls.filter(([url]) =>
+    url.startsWith(config.factory.url),
+  );
+  expect(factoryCalls).toHaveLength(0);
 });
 
 test("get menu as a registered user", async () => {

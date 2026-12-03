@@ -14,6 +14,9 @@ const SECRET_KEYS = new Set([
   "api_key",
   "secret",
   "authorization",
+  // Personal data: logs identify people by user id only (V20)
+  "email",
+  "name",
 ]);
 const REDACTED = "*****";
 
@@ -71,9 +74,10 @@ class Logger {
     return this.userInfo(requestContext.getStore()?.req.user);
   }
 
+  // Just the id: names and emails don't belong in the logs (V20).
   userInfo(user) {
     if (!user) return null;
-    return { id: user.id, name: user.name, email: user.email };
+    return { id: user.id };
   }
 
   // Logging must never break a request, so nothing in here is allowed to throw.

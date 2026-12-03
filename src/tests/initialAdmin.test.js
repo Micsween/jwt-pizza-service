@@ -12,6 +12,7 @@ if (!["127.0.0.1", "localhost"].includes(dbHost)) {
 // V2: new databases used to always get the same admin email and password.
 // Each test starts the database layer against its own brand new database.
 let dbName;
+let loadedDBs = [];
 
 function loadDB(defaultAdmin) {
   let loaded;
@@ -26,6 +27,7 @@ function loadDB(defaultAdmin) {
     }));
     loaded = require("../database/database.js").DB;
   });
+  loadedDBs.push(loaded);
   return loaded;
 }
 
@@ -68,6 +70,8 @@ beforeEach(() => {
 
 afterEach(async () => {
   jest.dontMock("../config.js");
+  await Promise.all(loadedDBs.map((DB) => DB.close()));
+  loadedDBs = [];
   const connection = await adminConnection();
   await connection.query(`DROP DATABASE IF EXISTS ${dbName}`);
   await connection.end();
@@ -109,7 +113,9 @@ test("an existing database doesn't need defaultAdmin", async () => {
 test("the docs don't contain the old admin login", async () => {
   const app = require("../service");
   // Loading the service starts the database, so don't finish before it has
-  await require("../database/database.js").DB.initialized;
+  const { DB } = require("../database/database.js");
+  await DB.initialized;
+  loadedDBs.push(DB);
   const docsRes = await request(app).get("/api/docs");
   expect(docsRes.status).toBe(200);
   expect(docsRes.text).not.toContain("a@jwt.com");

@@ -56,6 +56,7 @@ franchiseRouter.docs = [
 ];
 
 // getFranchises
+// page and limit are checked (and limit capped) by DB.getFranchises (V7, V13).
 franchiseRouter.get(
   '/',
   asyncHandler(async (req, res) => {

@@ -1,7 +1,8 @@
 const express = require("express");
-const { asyncHandler } = require("../endpointHelper.js");
+const { asyncHandler, StatusCodeError } = require("../endpointHelper.js");
 const { DB, Role } = require("../database/database.js");
 const { authRouter, setAuth } = require("./authRouter.js");
+const { passwordProblem } = require("../passwordPolicy.js");
 
 const userRouter = express.Router();
 
@@ -41,7 +42,7 @@ userRouter.docs = [
     path: "/api/user/:userId",
     requiresAuth: true,
     description: "Update user",
-    example: `curl -X PUT localhost:3000/api/user/1 -d '{"name":"常用名字", "email":"admin@example.com", "password":"yourpassword"}' -H 'Content-Type: application/json' -H 'Authorization: Bearer tttttt'`,
+    example: `curl -X PUT localhost:3000/api/user/1 -d '{"name":"常用名字", "email":"admin@example.com", "password":"a long new password"}' -H 'Content-Type: application/json' -H 'Authorization: Bearer tttttt'`,
     response: {
       user: {
         id: 1,
@@ -84,8 +85,19 @@ userRouter.put(
     if (user.id !== userId && !user.isRole(Role.Admin)) {
       return res.status(403).json({ message: "unauthorized" });
     }
+    if (password) {
+      const problem = passwordProblem(password);
+      if (problem) {
+        throw new StatusCodeError(problem, 400);
+      }
+    }
 
     const updatedUser = await DB.updateUser(userId, name, email, password);
+    // Only users updating themselves get a token. An admin editing someone
+    // else must not receive a login for that person (V5).
+    if (user.id !== userId) {
+      return res.json({ user: updatedUser });
+    }
     const auth = await setAuth(updatedUser);
     res.json({ user: updatedUser, token: auth });
   }),
@@ -113,13 +125,12 @@ userRouter.get(
   authRouter.authenticateToken,
   asyncHandler(async (req, res) => {
     const user = req.user;
-    const name = req.query.name;
-    //the assumption here is that there are default page numbers and a user can never ask for page NAN or not ask for a page
-    const page = Number(req.query.page);
-    const limit = Number(req.query.limit);
     if (!user.isRole(Role.Admin)) {
       return res.status(403).json({ message: "unauthorized" });
     }
+    // The database layer checks page and limit and uses its defaults when
+    // they're missing, so pass them through untouched.
+    const { page, limit, name } = req.query;
     const users_more = await DB.getUsers(page, limit, name);
     res.json(users_more);
   }),

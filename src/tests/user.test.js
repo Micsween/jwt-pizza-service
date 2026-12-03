@@ -2,8 +2,16 @@ const request = require("supertest");
 const app = require("../service");
 const { DB, Role } = require("../database/database.js");
 const config = require("../config.js");
-const testUser = { name: "pizza diner", email: "reg@test.com", password: "a" };
-const testAdmin = { name: "admin", email: "admin@test.com", password: "admin" };
+const testUser = {
+  name: "pizza diner",
+  email: "reg@test.com",
+  password: "a long diner password",
+};
+const testAdmin = {
+  name: "admin",
+  email: "admin@test.com",
+  password: "a long admin password",
+};
 
 const dbHost = config.db.connection.host;
 if (!["127.0.0.1", "localhost"].includes(dbHost)) {
@@ -29,6 +37,10 @@ beforeAll(async () => {
   await DB.addUser({ ...testAdmin, roles: [{ role: Role.Admin }] });
   const adminRes = await request(app).put("/api/auth").send(testAdmin);
   testAdminAuthToken = adminRes.body.token;
+});
+
+afterAll(async () => {
+  await DB.close();
 });
 
 //happy path 200
@@ -199,20 +211,131 @@ test("update user password", async () => {
   const updateRes = await request(app)
     .put(`/api/user/${user.id}`)
     .set("Authorization", `Bearer ${userToken}`)
-    .send({ email: user.email, password: "new password" });
+    .send({ email: user.email, password: "a long new password" });
   expect(updateRes.status).toBe(200);
 
   const login = (password) =>
     request(app).put("/api/auth").send({ email: user.email, password });
-  expect((await login("new password")).status).toBe(200);
+  expect((await login("a long new password")).status).toBe(200);
   expect((await login(user.password)).status).toBe(404);
+});
+
+// V16: a password change used to leave every old session working
+test("changing the password logs out old sessions", async () => {
+  const [user, oldToken] = await registerUser(randomName());
+
+  const updateRes = await request(app)
+    .put(`/api/user/${user.id}`)
+    .set("Authorization", `Bearer ${oldToken}`)
+    .send({ password: "a long new password" });
+  expect(updateRes.status).toBe(200);
+
+  const me = (token) =>
+    request(app).get("/api/user/me").set("Authorization", `Bearer ${token}`);
+  expect((await me(oldToken)).status).toBe(401);
+  // the token that came back with the change still works
+  expect((await me(updateRes.body.token)).status).toBe(200);
+});
+
+test("tokens expire", async () => {
+  const [, token] = await registerUser(randomName());
+  const { iat, exp } = JSON.parse(
+    Buffer.from(token.split(".")[1], "base64url").toString(),
+  );
+  expect(exp).toBeGreaterThan(iat);
+});
+
+// V4: name and email used to be pasted into the UPDATE statement
+test("update user stores SQL in the name as plain text", async () => {
+  const [user, userToken] = await registerUser(randomName());
+  const [other] = await registerUser(randomName());
+  const sneakyName = `x', email='${other.email}' WHERE id=${other.id} -- `;
+
+  const updateRes = await request(app)
+    .put(`/api/user/${user.id}`)
+    .set("Authorization", `Bearer ${userToken}`)
+    .send({ name: sneakyName });
+
+  expect(updateRes.status).toBe(200);
+  expect(updateRes.body.user).toMatchObject({ id: user.id, name: sneakyName, email: user.email });
+  const otherNow = await DB.getUserById(other.id);
+  expect(otherNow).toMatchObject({ name: other.name, email: other.email });
+});
+
+// V5: changing your email to someone else's used to return their account
+test("update user can't take another user's email", async () => {
+  const [user, userToken] = await registerUser(randomName());
+  const [other] = await registerUser(randomName());
+
+  const updateRes = await request(app)
+    .put(`/api/user/${user.id}`)
+    .set("Authorization", `Bearer ${userToken}`)
+    .send({ email: other.email });
+
+  expect(updateRes.status).toBe(409);
+  expect(updateRes.body).toEqual({ message: "email is already in use" });
+  expect(updateRes.body.token).toBeUndefined();
+  expect((await DB.getUserById(user.id)).email).toBe(user.email);
+});
+
+test("register can't reuse an email", async () => {
+  const [user] = await registerUser(randomName());
+
+  const registerRes = await request(app)
+    .post("/api/auth")
+    .send({ name: "copycat", email: user.email, password: "a long copycat password" });
+
+  expect(registerRes.status).toBe(409);
+  expect(registerRes.body.token).toBeUndefined();
+});
+
+test("an admin updating someone else gets no token for them", async () => {
+  const [user] = await registerUser(randomName());
+  const newName = randomName();
+
+  const updateRes = await request(app)
+    .put(`/api/user/${user.id}`)
+    .set("Authorization", `Bearer ${testAdminAuthToken}`)
+    .send({ name: newName });
+
+  expect(updateRes.status).toBe(200);
+  expect(updateRes.body.user).toMatchObject({ id: user.id, name: newName });
+  expect(updateRes.body.token).toBeUndefined();
+});
+
+// V7, V13: page and limit used to go straight into the SQL text
+test.each([
+  ["limit", "limit=1 UNION SELECT password FROM user", "invalid limit"],
+  ["limit", "limit=0", "invalid limit"],
+  ["page", "page=abc", "invalid page"],
+  ["page", "page=0", "invalid page"],
+])("list users rejects a bad %s (%s)", async (_label, query, message) => {
+  const listUsersRes = await request(app)
+    .get(`/api/user?${query}`)
+    .set("Authorization", `Bearer ${testAdminAuthToken}`);
+  expect(listUsersRes.status).toBe(400);
+  expect(listUsersRes.body).toEqual({ message });
+});
+
+test("list users works without page and limit, and caps the limit", async () => {
+  const defaultRes = await request(app)
+    .get("/api/user")
+    .set("Authorization", `Bearer ${testAdminAuthToken}`);
+  expect(defaultRes.status).toBe(200);
+  expect(defaultRes.body.users.length).toBeLessThanOrEqual(10);
+
+  const hugeRes = await request(app)
+    .get("/api/user?limit=99999")
+    .set("Authorization", `Bearer ${testAdminAuthToken}`);
+  expect(hugeRes.status).toBe(200);
+  expect(hugeRes.body.users.length).toBeLessThanOrEqual(100);
 });
 
 async function registerUser(name = "pizza diner") {
   const testUser = {
     name,
     email: `${randomName()}@test.com`,
-    password: "a",
+    password: "a long diner password",
   };
   const registerRes = await request(app).post("/api/auth").send(testUser);
   registerRes.body.user.password = testUser.password;

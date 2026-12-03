@@ -7,13 +7,30 @@ const jwt = require("jsonwebtoken");
 const config = require("../config.js");
 
 // Fake DB: every token counts as logged in, and orders are "saved" with an id.
-jest.mock("../database/database.js", () => ({
-  Role: { Diner: "diner", Franchisee: "franchisee", Admin: "admin" },
-  DB: {
-    isLoggedIn: jest.fn(async () => true),
-    addDinerOrder: jest.fn(async (user, order) => ({ ...order, id: 1 })),
-  },
-}));
+// Like the real one, it takes prices from the menu, not from the order (V8).
+jest.mock("../database/database.js", () => {
+  const menu = {
+    1: { description: "Veggie", price: 0.05 },
+    2: { description: "Pepperoni", price: 0.0042 },
+  };
+  return {
+    Role: { Diner: "diner", Franchisee: "franchisee", Admin: "admin" },
+    DB: {
+      isLoggedIn: jest.fn(async () => true),
+      getUserById: jest.fn(async (id) => ({
+        id,
+        name: "test diner",
+        email: "d@test.com",
+        roles: [{ role: "diner" }],
+      })),
+      addDinerOrder: jest.fn(async (user, order) => ({
+        ...order,
+        items: order.items.map((item) => ({ menuId: item.menuId, ...menu[item.menuId] })),
+        id: 1,
+      })),
+    },
+  };
+});
 
 const PUSH_INTERVAL_MS = 10000;
 const diner = { id: 7, name: "test diner", email: "d@test.com", roles: [{ role: "diner" }] };

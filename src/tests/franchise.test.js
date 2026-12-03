@@ -54,6 +54,7 @@ beforeAll(async () => {
 afterAll(async () => {
   //get rid of all the franchise we created.
   await DB.deleteFranchise(testFranchise.id);
+  await DB.close();
 });
 
 //happy path 200
@@ -294,6 +295,6 @@ test("deleting a franchise only removes its franchisee roles", async () => {
     await connection.execute("DELETE FROM userRole WHERE objectId=?", [
       franchise.id,
     ]);
-    await connection.end();
+    connection.release();
   }
 });
