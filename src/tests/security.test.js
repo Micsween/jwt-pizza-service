@@ -146,6 +146,39 @@ test("roles come from the database, not the token", async () => {
   }
 });
 
+// N3: MySQL matches emails ignoring case and accents, so the limit has to count
+// per account, not per spelling of the email.
+test("a locked account can't be reached with another spelling of its email", async () => {
+  const name = randomName();
+  const target = {
+    name: "spelling target",
+    email: `strasse${name}@test.com`,
+    password: "a long target password",
+  };
+  const { id } = await DB.addUser({ ...target, roles: [{ role: Role.Diner }] });
+  const login = (email, password) =>
+    request(app).put("/api/auth").send({ email, password });
+
+  try {
+    for (let i = 0; i < 10; i++) {
+      await login(target.email, "not the password");
+    }
+    // The accented spelling is the bypass review N3 confirmed
+    const accented = await login(`stràsse${name}@test.com`, target.password);
+    expect(accented.status).toBe(429);
+    // None of these may log in either, whether or not MySQL matches them
+    for (const variant of [
+      target.email.toUpperCase(),
+      `STRÁSSÉ${name}@TÉST.CÓM`,
+      `straße${name}@test.com`,
+    ]) {
+      expect((await login(variant, target.password)).status).not.toBe(200);
+    }
+  } finally {
+    await DB.deleteUser(id);
+  }
+});
+
 // V9. Last, because it uses up this file's login allowance.
 test("too many failed logins for one account are blocked", async () => {
   // its own account, so failures from other tests don't count toward the limit

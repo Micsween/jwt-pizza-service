@@ -7,3 +7,4 @@ dist
 docker-compose.yml
 config.js
 artifacts.md
+vulnerabilities2-readme.md

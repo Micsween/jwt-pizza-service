@@ -2,12 +2,20 @@ const request = require("supertest");
 const app = require("../service");
 const { DB, Role } = require("../database/database.js");
 const config = require("../config.js");
-const testUser = { name: "pizza diner", email: "reg@test.com", password: "a" };
-const testAdmin = { name: "admin", email: "admin@test.com", password: "admin" };
+const testUser = {
+  name: "pizza diner",
+  email: "reg@test.com",
+  password: "a long diner password",
+};
+const testAdmin = {
+  name: "pizza admin",
+  email: "admin@test.com",
+  password: "a long admin password",
+};
 const testFranchisee = {
   name: "pizza franchisee",
   email: "franchisee@test.com",
-  password: "f",
+  password: "a long franchisee password",
 };
 let testUserAuthToken;
 let testAdminAuthToken;

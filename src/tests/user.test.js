@@ -211,7 +211,11 @@ test("update user password", async () => {
   const updateRes = await request(app)
     .put(`/api/user/${user.id}`)
     .set("Authorization", `Bearer ${userToken}`)
-    .send({ email: user.email, password: "a long new password" });
+    .send({
+      email: user.email,
+      password: "a long new password",
+      currentPassword: user.password,
+    });
   expect(updateRes.status).toBe(200);
 
   const login = (password) =>
@@ -227,7 +231,7 @@ test("changing the password logs out old sessions", async () => {
   const updateRes = await request(app)
     .put(`/api/user/${user.id}`)
     .set("Authorization", `Bearer ${oldToken}`)
-    .send({ password: "a long new password" });
+    .send({ password: "a long new password", currentPassword: user.password });
   expect(updateRes.status).toBe(200);
 
   const me = (token) =>
@@ -270,7 +274,7 @@ test("update user can't take another user's email", async () => {
   const updateRes = await request(app)
     .put(`/api/user/${user.id}`)
     .set("Authorization", `Bearer ${userToken}`)
-    .send({ email: other.email });
+    .send({ email: other.email, currentPassword: user.password });
 
   expect(updateRes.status).toBe(409);
   expect(updateRes.body).toEqual({ message: "email is already in use" });
@@ -283,7 +287,7 @@ test("register can't reuse an email", async () => {
 
   const registerRes = await request(app)
     .post("/api/auth")
-    .send({ name: "copycat", email: user.email, password: "a long copycat password" });
+    .send({ name: "copycat", email: user.email, password: "a long imitation password" });
 
   expect(registerRes.status).toBe(409);
   expect(registerRes.body.token).toBeUndefined();
@@ -329,6 +333,108 @@ test("list users works without page and limit, and caps the limit", async () => 
     .set("Authorization", `Bearer ${testAdminAuthToken}`);
   expect(hugeRes.status).toBe(200);
   expect(hugeRes.body.users.length).toBeLessThanOrEqual(100);
+});
+
+// N7: a stolen token alone used to be enough to change the password or email
+describe("changing your own password or email needs the current password", () => {
+  const update = (user, token, body) =>
+    request(app)
+      .put(`/api/user/${user.id}`)
+      .set("Authorization", `Bearer ${token}`)
+      .send(body);
+  const canLogIn = async (email, password) =>
+    (await request(app).put("/api/auth").send({ email, password })).status === 200;
+
+  test.each([
+    ["the password", () => ({ password: "an attacker chosen password" })],
+    ["the email", () => ({ email: `${randomName()}@attacker.com` })],
+  ])("changing %s without it is refused", async (_label, change) => {
+    const [user, token] = await registerUser(randomName());
+
+    const res = await update(user, token, change());
+
+    expect(res.status).toBe(400);
+    expect(res.body).toEqual({
+      message: "current password is required to change your password or email",
+    });
+    expect(await canLogIn(user.email, user.password)).toBe(true);
+  });
+
+  test("a wrong current password is refused", async () => {
+    const [user, token] = await registerUser(randomName());
+
+    const res = await update(user, token, {
+      password: "an attacker chosen password",
+      currentPassword: "a wrong guess at it",
+    });
+
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ message: "current password is incorrect" });
+    expect(await canLogIn(user.email, user.password)).toBe(true);
+  });
+
+  test("changing the email works with it", async () => {
+    const [user, token] = await registerUser(randomName());
+    const newEmail = `${randomName()}@test.com`;
+
+    const res = await update(user, token, { email: newEmail, currentPassword: user.password });
+
+    expect(res.status).toBe(200);
+    expect(res.body.user.email).toBe(newEmail);
+    expect(await canLogIn(newEmail, user.password)).toBe(true);
+  });
+
+  // What the frontend sends when only the name changes
+  test("changing only the name doesn't need it", async () => {
+    const [user, token] = await registerUser(randomName());
+
+    const res = await update(user, token, { name: "new name", email: user.email });
+
+    expect(res.status).toBe(200);
+    expect(res.body.user.name).toBe("new name");
+  });
+
+  test("an admin changing someone else's password doesn't need theirs", async () => {
+    const [user] = await registerUser(randomName());
+
+    const res = await request(app)
+      .put(`/api/user/${user.id}`)
+      .set("Authorization", `Bearer ${testAdminAuthToken}`)
+      .send({ password: "an admin chosen password" });
+
+    expect(res.status).toBe(200);
+    expect(await canLogIn(user.email, "an admin chosen password")).toBe(true);
+  });
+
+  test("guessing the current password is rate limited like logins", async () => {
+    const [user, token] = await registerUser(randomName());
+    const guess = () =>
+      update(user, token, { password: "an attacker chosen password", currentPassword: "a wrong guess" });
+
+    for (let i = 0; i < 10; i++) {
+      expect((await guess()).status).toBe(401);
+    }
+    expect((await guess()).status).toBe(429);
+    // the guesses count toward the same limit as logins
+    const loginRes = await request(app)
+      .put("/api/auth")
+      .send({ email: user.email, password: user.password });
+    expect(loginRes.status).toBe(429);
+  });
+
+  test("someone else's forbidden updates don't lock the account", async () => {
+    const [victim] = await registerUser(randomName());
+    const [, attackerToken] = await registerUser(randomName());
+
+    for (let i = 0; i < 15; i++) {
+      const res = await update(victim, attackerToken, {
+        password: "an attacker chosen password",
+        currentPassword: "a wrong guess",
+      });
+      expect(res.status).toBe(403);
+    }
+    expect(await canLogIn(victim.email, victim.password)).toBe(true);
+  });
 });
 
 async function registerUser(name = "pizza diner") {

@@ -14,18 +14,35 @@ const TOKEN_LIFETIME = config.jwtExpiresIn ?? "1d";
 // logins don't count. The per-account limit stops guessing one password, and
 // the per-IP limit stops trying a few passwords on many accounts.
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+// Failures are counted per account, not per spelling of the email. MySQL
+// matches emails ignoring case and accents, so counting the typed text let
+// "víctim@…" get 10 more guesses at "victim@…" (N3). Asking MySQL which
+// account it is makes every spelling it accepts share one count.
+async function accountKey(req) {
+  // A password check on an account's own route (PUT /api/user/:userId)
+  if (req.params?.userId !== undefined) {
+    return `account:${Number(req.params.userId)}`;
+  }
+  const email = req.body?.email;
+  if (typeof email !== "string" || !email) {
+    return "account:none"; // the login itself rejects these
+  }
+  const userId = await DB.getUserIdByEmail(email);
+  // No account to protect: count the text, so the per-IP limit isn't the only one
+  return userId ? `account:${userId}` : `email:${email.toLowerCase()}`;
+}
 const loginLimiters = [
   { limit: 30, keyGenerator: undefined }, // the default key is the client IP
-  {
-    limit: 10,
-    keyGenerator: (req) => `email:${String(req.body?.email).toLowerCase()}`,
-  },
+  { limit: 10, keyGenerator: accountKey },
 ].map(({ limit, keyGenerator }) =>
   rateLimit({
     windowMs: LOGIN_WINDOW_MS,
     limit,
     keyGenerator,
+    // Only a wrong password counts: 404 from login, 401 from a password check
     skipSuccessfulRequests: true,
+    requestWasSuccessful: (req, res) => ![401, 404].includes(res.statusCode),
     standardHeaders: "draft-8",
     legacyHeaders: false,
     handler: (req, res) => {
@@ -57,7 +74,7 @@ authRouter.docs = [
     method: "PUT",
     path: "/api/auth",
     description: "Login existing user",
-    example: `curl -X PUT localhost:3000/api/auth -d '{"email":"admin@example.com", "password":"yourpassword"}' -H 'Content-Type: application/json'`,
+    example: `curl -X PUT localhost:3000/api/auth -d '{"email":"admin@example.com", "password":"your long password"}' -H 'Content-Type: application/json'`,
     response: {
       user: {
         id: 1,
@@ -118,7 +135,7 @@ authRouter.post(
         .status(400)
         .json({ message: "name, email, and password are required" });
     }
-    const problem = passwordProblem(password);
+    const problem = passwordProblem(password, { email, name });
     if (problem) {
       throw new StatusCodeError(problem, 400);
     }
@@ -188,4 +205,8 @@ function readAuthToken(req) {
   return null;
 }
 
-module.exports = { authRouter, setAuthUser, setAuth };
+// Wrong passwords anywhere (logins and the current-password check when changing
+// a password or email) share these limits, so neither can be used to guess more.
+const passwordLimiters = loginLimiters;
+
+module.exports = { authRouter, setAuthUser, setAuth, passwordLimiters };

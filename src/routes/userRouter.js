@@ -1,7 +1,7 @@
 const express = require("express");
 const { asyncHandler, StatusCodeError } = require("../endpointHelper.js");
 const { DB, Role } = require("../database/database.js");
-const { authRouter, setAuth } = require("./authRouter.js");
+const { authRouter, setAuth, passwordLimiters } = require("./authRouter.js");
 const { passwordProblem } = require("../passwordPolicy.js");
 
 const userRouter = express.Router();
@@ -41,8 +41,9 @@ userRouter.docs = [
     method: "PUT",
     path: "/api/user/:userId",
     requiresAuth: true,
-    description: "Update user",
-    example: `curl -X PUT localhost:3000/api/user/1 -d '{"name":"常用名字", "email":"admin@example.com", "password":"a long new password"}' -H 'Content-Type: application/json' -H 'Authorization: Bearer tttttt'`,
+    description:
+      "Update user. Changing your own password or email also needs currentPassword.",
+    example: `curl -X PUT localhost:3000/api/user/1 -d '{"name":"常用名字", "email":"admin@example.com", "password":"a long new password", "currentPassword":"your current password"}' -H 'Content-Type: application/json' -H 'Authorization: Bearer tttttt'`,
     response: {
       user: {
         id: 1,
@@ -74,19 +75,69 @@ userRouter.get(
   }),
 );
 
+// Users may update themselves, and admins may update anyone.
+function requireSelfOrAdmin(req, res, next) {
+  if (req.user.id !== Number(req.params.userId) && !req.user.isRole(Role.Admin)) {
+    return res.status(403).json({ message: "unauthorized" });
+  }
+  next();
+}
+
+// Whether this update needs the current password: users changing their own
+// password or email (N7). A stolen token alone mustn't be enough to lock the
+// owner out. Admins changing someone else's account don't need it.
+function needsCurrentPassword(req) {
+  if (req.user.id !== Number(req.params.userId)) {
+    return false;
+  }
+  const { email, password } = req.body ?? {};
+  return Boolean(password) || (Boolean(email) && email !== req.user.email);
+}
+
+// The current-password check could be used to guess passwords, so wrong
+// guesses here count toward the same limits as failed logins.
+function limitPasswordChecks(req, res, next) {
+  if (!needsCurrentPassword(req)) {
+    return next();
+  }
+  const run = passwordLimiters.reduceRight(
+    (then, limiter) => () => limiter(req, res, then),
+    next,
+  );
+  run();
+}
+
 // updateUser
 userRouter.put(
   "/:userId",
   authRouter.authenticateToken,
+  requireSelfOrAdmin,
+  limitPasswordChecks,
   asyncHandler(async (req, res) => {
-    const { name, email, password } = req.body;
+    const { name, email, password, currentPassword } = req.body;
     const userId = Number(req.params.userId);
     const user = req.user;
-    if (user.id !== userId && !user.isRole(Role.Admin)) {
-      return res.status(403).json({ message: "unauthorized" });
+
+    if (needsCurrentPassword(req)) {
+      if (!currentPassword) {
+        throw new StatusCodeError(
+          "current password is required to change your password or email",
+          400,
+        );
+      }
+      if (!(await DB.verifyPassword(userId, currentPassword))) {
+        throw new StatusCodeError("current password is incorrect", 401);
+      }
     }
+
+    // Checked whenever the update would change the password. Empty means
+    // "leave it alone", as in DB.updateUser.
     if (password) {
-      const problem = passwordProblem(password);
+      const target = user.id === userId ? user : await DB.getUserById(userId);
+      const problem = passwordProblem(password, {
+        email: email || target.email,
+        name: name || target.name,
+      });
       if (problem) {
         throw new StatusCodeError(problem, 400);
       }

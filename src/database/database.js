@@ -3,6 +3,7 @@ const bcrypt = require("bcrypt");
 const config = require("../config.js");
 const { StatusCodeError, parseIntParam } = require("../endpointHelper.js");
 const { Role } = require("../model/model.js");
+const { passwordProblem } = require("../passwordPolicy.js");
 const dbModel = require("./dbModel.js");
 const logger = require("../logs.js");
 
@@ -124,6 +125,41 @@ class DB {
         throw new StatusCodeError("unknown user", 404);
       }
       return await this.withRoles(connection, user);
+    } finally {
+      connection.release();
+    }
+  }
+
+  // The id of the account MySQL matches this email to, or null. MySQL ignores
+  // case and accents here, so other spellings of an email find the same account.
+  async getUserIdByEmail(email) {
+    const connection = await this.getConnection();
+    try {
+      const [user] = await this.query(
+        connection,
+        `SELECT id FROM user WHERE email=? ORDER BY id LIMIT 1`,
+        [email],
+      );
+      return user?.id ?? null;
+    } finally {
+      connection.release();
+    }
+  }
+
+  // Whether password is this account's password. Looks the account up by id,
+  // so a duplicate email can't make it check a different account.
+  async verifyPassword(userId, password) {
+    const connection = await this.getConnection();
+    try {
+      const [user] = await this.query(
+        connection,
+        `SELECT password FROM user WHERE id=?`,
+        [userId],
+      );
+      return await bcrypt.compare(
+        typeof password === "string" ? password : "",
+        user?.password ?? DUMMY_HASH,
+      ) && !!user;
     } finally {
       connection.release();
     }
@@ -722,6 +758,10 @@ class DB {
       throw new ConfigError(
         "config.js must set defaultAdmin.email and defaultAdmin.password to create a new database",
       );
+    }
+    const problem = passwordProblem(password, { email, name });
+    if (problem) {
+      throw new ConfigError(`defaultAdmin.password in config.js: ${problem}`);
     }
     return {
       name: name || "常用名字",
