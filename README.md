@@ -66,7 +66,6 @@ the GitHub repository secrets right before building the image:
 | `ALLOWED_ORIGINS` | no | comma separated, default `https://pizza.cybertron.click` |
 | `JWT_EXPIRES_IN` | no | default `1d` |
 
-The GitHub secret for `METRICS_ACCOUNT_ID` is named `METRICS_ACCOUNT_ID_KEY`.
 If a required secret is missing, the deploy job fails before anything is deployed.
 
 To create the first admin account from the command line, pass the password

@@ -65,7 +65,7 @@ jobs:
             },
             metrics: {
               source: 'jwt-pizza-service',
-              accountId: '${{ secrets.METRICS_ACCOUNT_ID_KEY }}',
+              accountId: '${{ secrets.METRICS_ACCOUNT_ID }}',
               endpointUrl: '${{ secrets.METRICS_ENDPOINT_URL }}',
               apiKey: '${{ secrets.METRICS_API_KEY }}',
             },  
@@ -137,7 +137,7 @@ jobs:
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
           FACTORY_API_KEY: ${{ secrets.FACTORY_API_KEY }}
           METRICS_ENDPOINT_URL: ${{ secrets.METRICS_ENDPOINT_URL }}
-          METRICS_ACCOUNT_ID: ${{ secrets.METRICS_ACCOUNT_ID_KEY }}
+          METRICS_ACCOUNT_ID: ${{ secrets.METRICS_ACCOUNT_ID }}
           METRICS_API_KEY: ${{ secrets.METRICS_API_KEY }}
           LOGGING_ENDPOINT_URL: ${{ secrets.LOGGING_ENDPOINT_URL }}
           LOGGING_ACCOUNT_ID: ${{ secrets.LOGGING_ACCOUNT_ID }}
