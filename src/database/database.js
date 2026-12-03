@@ -356,14 +356,19 @@ class DB {
     }
   }
 
-  async loginUser(userId, token) {
+  // expiresAt is when the token stops working, in seconds (the JWT's exp)
+  async loginUser(userId, token, expiresAt) {
     token = this.getTokenSignature(token);
     const connection = await this.getConnection();
     try {
+      // Expired sessions are useless, so drop them instead of keeping them
+      // forever (N4). Every login does this, so the table stays small.
+      await this.query(connection, `DELETE FROM auth WHERE expiresAt < NOW()`);
+      // FROM_UNIXTIME and NOW() use the same time zone, so they compare correctly
       await this.query(
         connection,
-        `INSERT INTO auth (token, userId) VALUES (?, ?) ON DUPLICATE KEY UPDATE token=token`,
-        [token, userId],
+        `INSERT INTO auth (token, userId, expiresAt) VALUES (?, ?, FROM_UNIXTIME(?)) ON DUPLICATE KEY UPDATE token=token`,
+        [token, userId, expiresAt],
       );
     } finally {
       connection.release();
@@ -376,7 +381,7 @@ class DB {
     try {
       const authResult = await this.query(
         connection,
-        `SELECT userId FROM auth WHERE token=?`,
+        `SELECT userId FROM auth WHERE token=? AND expiresAt > NOW()`,
         [token],
       );
       return authResult.length > 0;
@@ -704,6 +709,7 @@ class DB {
           await connection.query(statement);
         }
         await this.makeEmailsUnique(connection);
+        await this.addSessionExpiry(connection);
 
         if (initialAdmin) {
           this.addUser(initialAdmin);
@@ -725,6 +731,23 @@ class DB {
         }),
       );
     }
+  }
+
+  // Databases made before N4 was fixed have no expiresAt column in auth. Their
+  // sessions are deleted when it's added: tokens from before V16 have no expiry
+  // at all, so this is the only way to end them. Everyone logs in again once.
+  async addSessionExpiry(connection) {
+    const [columns] = await connection.query(
+      `SHOW COLUMNS FROM auth LIKE 'expiresAt'`,
+    );
+    if (columns.length > 0) {
+      return;
+    }
+    await connection.query(`DELETE FROM auth`);
+    await connection.query(
+      `ALTER TABLE auth ADD COLUMN expiresAt DATETIME NOT NULL, ADD INDEX (expiresAt)`,
+    );
+    console.log("Added session expiry; existing sessions were logged out");
   }
 
   // CREATE TABLE IF NOT EXISTS doesn't change a table that already exists,

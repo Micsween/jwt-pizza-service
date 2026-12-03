@@ -1,5 +1,5 @@
 const express = require("express");
-const { rateLimit } = require("express-rate-limit");
+const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
 const { authAttempt } = require("../metrics.js");
 const jwt = require("jsonwebtoken");
 const config = require("../config.js");
@@ -10,16 +10,36 @@ const { passwordProblem } = require("../passwordPolicy.js");
 // Tokens stop working after this long, even if nobody logs out (V16).
 const TOKEN_LIFETIME = config.jwtExpiresIn ?? "1d";
 
-// Failed logins allowed in each window before answering 429 (V9). Successful
-// logins don't count. The per-account limit stops guessing one password, and
-// the per-IP limit stops trying a few passwords on many accounts.
+// Failed logins allowed in each 15 minute window before answering 429 (V9).
+// Successful logins don't count. Three counts, so that an attacker's failures
+// block the attacker, not the account's owner (N5):
+//
+// | Key           | Limit | Stops                                             |
+// | ------------- | ----- | ------------------------------------------------- |
+// | IP            | 30    | one client trying a few passwords on many accounts |
+// | account       | 100   | many clients guessing one account (backstop)      |
+// | account + IP  | 10    | one client guessing one account                   |
+//
+// A blocked request doesn't count toward the others, so each IP adds at most 10
+// failures to an account: tripping the backstop takes 10 IPs. With the password
+// rules, 100 guesses per 15 minutes can't realistically find a password.
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+// The client's address. ipKeyGenerator groups an IPv6 /56 together, because one
+// person usually controls a whole block of IPv6 addresses.
+const clientKey = (req) => `ip:${ipKeyGenerator(req.ip)}`;
 
 // Failures are counted per account, not per spelling of the email. MySQL
 // matches emails ignoring case and accents, so counting the typed text let
 // "víctim@…" get 10 more guesses at "victim@…" (N3). Asking MySQL which
 // account it is makes every spelling it accepts share one count.
-async function accountKey(req) {
+function accountKey(req) {
+  // Several limiters ask for it, so look the account up once per request
+  req.rateLimitAccountKey ??= lookUpAccountKey(req);
+  return req.rateLimitAccountKey;
+}
+
+async function lookUpAccountKey(req) {
   // A password check on an account's own route (PUT /api/user/:userId)
   if (req.params?.userId !== undefined) {
     return `account:${Number(req.params.userId)}`;
@@ -33,8 +53,12 @@ async function accountKey(req) {
   return userId ? `account:${userId}` : `email:${email.toLowerCase()}`;
 }
 const loginLimiters = [
-  { limit: 30, keyGenerator: undefined }, // the default key is the client IP
-  { limit: 10, keyGenerator: accountKey },
+  { limit: 30, keyGenerator: clientKey },
+  { limit: 100, keyGenerator: accountKey },
+  {
+    limit: 10,
+    keyGenerator: async (req) => `${await accountKey(req)}|${clientKey(req)}`,
+  },
 ].map(({ limit, keyGenerator }) =>
   rateLimit({
     windowMs: LOGIN_WINDOW_MS,
@@ -51,6 +75,24 @@ const loginLimiters = [
     },
   }),
 );
+
+// New accounts allowed per IP per hour (N4). Each one costs about 170 ms of
+// bcrypt work, so unlimited signups could keep the server busy, and every
+// attempt counts, so registration can't check emails in bulk either (N6).
+// Off in tests, which register many users from one address.
+const registrationLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 10,
+  keyGenerator: clientKey,
+  skip: () => process.env.NODE_ENV === "test",
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  handler: (req, res) => {
+    res
+      .status(429)
+      .json({ message: "too many new accounts from this address, try again later" });
+  },
+});
 
 const authRouter = express.Router();
 
@@ -128,6 +170,7 @@ authRouter.authenticateToken = (req, res, next) => {
 // register
 authRouter.post(
   "/",
+  registrationLimiter,
   asyncHandler(async (req, res) => {
     const { name, email, password } = req.body;
     if (!name || !email || !password) {
@@ -186,7 +229,8 @@ async function setAuth(user) {
     algorithm: "HS256",
     expiresIn: TOKEN_LIFETIME,
   });
-  await DB.loginUser(user.id, token);
+  // Stored with the session, so the database can drop it once it expires (N4)
+  await DB.loginUser(user.id, token, jwt.decode(token).exp);
   return token;
 }
 
