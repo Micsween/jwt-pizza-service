@@ -3,6 +3,7 @@ const { asyncHandler, StatusCodeError } = require("../endpointHelper.js");
 const { DB, Role } = require("../database/database.js");
 const { authRouter, setAuth, passwordLimiters } = require("./authRouter.js");
 const { passwordProblem } = require("../passwordPolicy.js");
+const { emailProblem, nameProblem } = require("../userInput.js");
 
 const userRouter = express.Router();
 
@@ -117,6 +118,19 @@ userRouter.put(
     const { name, email, password, currentPassword } = req.body;
     const userId = Number(req.params.userId);
     const user = req.user;
+    // The account being changed, looked up only if a check needs it
+    let target = user.id === userId ? user : null;
+    const getTarget = async () => (target ??= await DB.getUserById(userId));
+
+    // Empty values mean "leave it alone", as in DB.updateUser. An unchanged
+    // email isn't checked again, so accounts made before emails were checked
+    // can still change their name (the frontend always sends the email).
+    const inputProblem =
+      (name ? nameProblem(name) : null) ??
+      (email && email !== (await getTarget()).email ? emailProblem(email) : null);
+    if (inputProblem) {
+      throw new StatusCodeError(inputProblem, 400);
+    }
 
     if (needsCurrentPassword(req)) {
       if (!currentPassword) {
@@ -133,10 +147,9 @@ userRouter.put(
     // Checked whenever the update would change the password. Empty means
     // "leave it alone", as in DB.updateUser.
     if (password) {
-      const target = user.id === userId ? user : await DB.getUserById(userId);
       const problem = passwordProblem(password, {
-        email: email || target.email,
-        name: name || target.name,
+        email: email || (await getTarget()).email,
+        name: name || (await getTarget()).name,
       });
       if (problem) {
         throw new StatusCodeError(problem, 400);

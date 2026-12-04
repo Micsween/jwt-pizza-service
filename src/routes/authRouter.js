@@ -6,6 +6,7 @@ const config = require("../config.js");
 const { asyncHandler, StatusCodeError } = require("../endpointHelper.js");
 const { DB, Role } = require("../database/database.js");
 const { passwordProblem } = require("../passwordPolicy.js");
+const { emailProblem, nameProblem } = require("../userInput.js");
 
 // Tokens stop working after this long, even if nobody logs out (V16).
 const TOKEN_LIFETIME = config.jwtExpiresIn ?? "1d";
@@ -178,7 +179,10 @@ authRouter.post(
         .status(400)
         .json({ message: "name, email, and password are required" });
     }
-    const problem = passwordProblem(password, { email, name });
+    const problem =
+      nameProblem(name) ??
+      emailProblem(email) ??
+      passwordProblem(password, { email, name });
     if (problem) {
       throw new StatusCodeError(problem, 400);
     }
