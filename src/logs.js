@@ -59,12 +59,16 @@ class Logger {
   }
 
   // ---- Unhandled exceptions ----
+  // A 4xx (like a wrong password) is the client's mistake, so it's a warning;
+  // only 5xx means the server failed. Every wrong password used to be logged
+  // as an error, which set off the error-log alert.
   errorLogger(err, req) {
-    this.log("error", "exception", {
+    const statusCode = err.statusCode ?? err.status ?? 500;
+    this.log(this.statusToLogLevel(statusCode), "exception", {
       user: this.userInfo(req?.user),
       method: req?.method,
       path: req?.originalUrl,
-      statusCode: err.statusCode ?? 500,
+      statusCode,
       message: err.message,
       stack: err.stack,
     });

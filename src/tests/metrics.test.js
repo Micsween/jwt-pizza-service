@@ -98,3 +98,30 @@ test("drops idle users", () => {
   expect(valueOf(nextPush(), "active_users")).toBe(0);
 });
 test.todo("drops users who have been idle longer than the active window");
+
+// ---- each running copy has its own label ----
+
+const instanceIds = (metrics) =>
+  new Set(
+    metrics.map(
+      (m) =>
+        (m.sum ?? m.gauge).dataPoints[0].attributes.find((a) => a.key === "instance_id")?.value
+          .stringValue,
+    ),
+  );
+
+test("every metric is labeled with this copy's instance_id", () => {
+  const ids = instanceIds(nextPush());
+  expect(ids.size).toBe(1);
+  expect([...ids][0]).toMatch(/^[0-9a-f]{8}$/);
+});
+
+// During a deploy the old and new copies overlap. Different labels keep their
+// totals apart, instead of mixing into one counter that seems to jump.
+test("two copies of the service use different instance_ids", () => {
+  const [first] = instanceIds(nextPush());
+  jest.resetModules();
+  require("../metrics.js");
+  const [second] = instanceIds(nextPush());
+  expect(second).not.toBe(first);
+});

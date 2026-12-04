@@ -1,5 +1,12 @@
 const config = require("./config");
 const os = require("os");
+const { randomUUID } = require("crypto");
+
+// Different for every running copy of the service. During a deploy the old
+// and new copies run side by side for a few minutes; without this label
+// their totals were mixed into one counter, which looked like a huge spike
+// of orders and requests (false alarms). Queries add the copies up with sum().
+const INSTANCE_ID = randomUUID().slice(0, 8);
 
 const requests = { GET: 0, PUT: 0, POST: 0, DELETE: 0 }; //these should be initialized to 0 so that if theres nothing it's still visible
 // user id -> timestamp (ms) of their most recent request
@@ -171,7 +178,11 @@ function createMetric(
   valueType,
   attributes,
 ) {
-  attributes = { ...attributes, source: config.metrics.source };
+  attributes = {
+    ...attributes,
+    source: config.metrics.source,
+    instance_id: INSTANCE_ID,
+  };
 
   const metric = {
     name: metricName,
