@@ -7,6 +7,9 @@ if [ -z "$1" ]; then
   exit 1
 fi
 host=$1
+# The franchise and store the diners order from (1 and 1 on a freshly seeded database)
+FRANCHISE_ID=${FRANCHISE_ID:-1}
+STORE_ID=${STORE_ID:-1}
 
 # The same passwords generatePizzaData.sh was given
 if [ -z "$DINER_PASSWORD" ] || [ -z "$FRANCHISEE_PASSWORD" ]; then
@@ -66,7 +69,7 @@ pid3=$!
 while true; do
   token=$(login "d@jwt.com" "$DINER_PASSWORD")
   echo "Login diner..." $( [ -z "$token" ] && echo "false" || echo "true" )
-  result=$(execute_curl "-X POST $host/api/order -H 'Content-Type: application/json' -d '{\"franchiseId\": 1, \"storeId\":1, \"items\":[{ \"menuId\": 1 }]}'  -H \"Authorization: Bearer $token\"")
+  result=$(execute_curl "-X POST $host/api/order -H 'Content-Type: application/json' -d '{\"franchiseId\": $FRANCHISE_ID, \"storeId\": $STORE_ID, \"items\":[{ \"menuId\": 1 }]}'  -H \"Authorization: Bearer $token\"")
   echo "Bought a pizza..." $result
   sleep 20
   result=$(execute_curl "-X DELETE $host/api/auth -H \"Authorization: Bearer $token\"")
@@ -85,7 +88,7 @@ while true; do
   do items+=', { "menuId": 1 }'
   done
   
-  result=$(execute_curl "-X POST $host/api/order -H 'Content-Type: application/json' -d '{\"franchiseId\": 1, \"storeId\":1, \"items\":[$items]}'  -H \"Authorization: Bearer $token\"")
+  result=$(execute_curl "-X POST $host/api/order -H 'Content-Type: application/json' -d '{\"franchiseId\": $FRANCHISE_ID, \"storeId\": $STORE_ID, \"items\":[$items]}'  -H \"Authorization: Bearer $token\"")
   echo "Bought too many pizzas..." $result  
   sleep 5
   result=$(execute_curl "-X DELETE $host/api/auth -H \"Authorization: Bearer $token\"")
