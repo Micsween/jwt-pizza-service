@@ -1,6 +1,6 @@
 const express = require("express");
 const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
-const { authAttempt } = require("../metrics.js");
+const { authAttempt, authBlocked } = require("../metrics.js");
 const jwt = require("jsonwebtoken");
 const config = require("../config.js");
 const { asyncHandler, StatusCodeError } = require("../endpointHelper.js");
@@ -70,8 +70,10 @@ const loginLimiters = [
     requestWasSuccessful: (req, res) => ![401, 404].includes(res.statusCode),
     standardHeaders: "draft-8",
     legacyHeaders: false,
+    // Counted apart from failures: no password was checked, so it isn't a
+    // guess. This also covers blocked password changes (PUT /api/user).
     handler: (req, res) => {
-      authAttempt(false);
+      authBlocked();
       res.status(429).json({ message: "too many failed logins, try again later" });
     },
   }),

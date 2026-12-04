@@ -6,8 +6,9 @@ const requests = { GET: 0, PUT: 0, POST: 0, DELETE: 0 }; //these should be initi
 const activeUsers = new Map();
 // a user counts as active if they made a request within this window
 const ACTIVE_WINDOW_MS = 5 * 60 * 1000;
-// login attempts by outcome
-const authAttempts = { success: 0, failure: 0 };
+// login attempts by outcome. "blocked" means the rate limit refused the
+// request before any password was checked, so it isn't a guess.
+const authAttempts = { success: 0, failure: 0, blocked: 0 };
 
 // latency samples collected since the last push, in ms.
 // unlike the counters above, these are reset after every push.
@@ -40,8 +41,14 @@ function requestTracker(req, res, next) {
   next();
 }
 
+// A password was checked: at login, true if it was right
 function authAttempt(success) {
   authAttempts[success ? "success" : "failure"] += 1;
+}
+
+// Too many failures: refused with 429 without checking the password
+function authBlocked() {
+  authAttempts.blocked += 1;
 }
 
 const pizzaStats = { sold: 0, creationFailures: 0, revenue: 0 };
@@ -227,4 +234,4 @@ function sendMetricToGrafana(metrics) {
     });
 }
 
-module.exports = { requestTracker, authAttempt, pizzaPurchase, pizzaLatency };
+module.exports = { requestTracker, authAttempt, authBlocked, pizzaPurchase, pizzaLatency };
